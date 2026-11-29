@@ -44,8 +44,7 @@ static bool speed_given = false, limit_given = false;
 static bool have_state = false, was_running = false, score_saved = false;
 static bool name_given = false;
 
-/* New @STATE lines only mark the screen as outdated; the main loop redraws
- * it once after all pending data was processed. */
+/* New @STATE lines only mark the screen as outdated; the main loop redraws*/
 static bool redraw_needed = false;
 static unsigned long state_count = 0;
 
@@ -278,13 +277,13 @@ static void draw_game(void) {
       game.limit);
   out("Leesett: %d | Elkapott: %d | Elhibázott: %d\n", game.fallen, game.caught,
       game.fallen - game.caught);
-  out("\n     FA1      FA2      FA3      FA4\n");
-  out("    /|\\      /|\\      /|\\      /|\\\n");
+  out("\n   FA1        FA2        FA3        FA4\n");
+  out("   /|\\        /|\\        /|\\        /|\\\n");
   for (int row = 0; row < 3; ++row) {
     for (int col = 0; col < TREES; ++col)
       out("    %-7s", game.running && game.banana == col && game.phase == row
                           ? "(o)"
-                          : " |");
+                          : "|");
     out("\n");
   }
   for (int col = 0; col < TREES; ++col)
