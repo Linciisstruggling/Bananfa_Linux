@@ -1,23 +1,23 @@
 #define _DEFAULT_SOURCE
 
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
-#include <stdarg.h>
+#include <errno.h>  //errno and error codes (EINTR)
+#include <fcntl.h>  //open() flags (O:RDWR, O_NOCITTY)
+#include <poll.h>  //poll() waits for several file descriptors at once
+#include <signal.h>  //signal handlers(cntrl+c, window size)
+#include <stdarg.h>  //used by out(), variable argument lists
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <termios.h>
-#include <time.h>
-#include <unistd.h>
+#include <sys/ioctl.h> //ioctl() to ask the terminal size
+#include <termios.h>  //terminal and serial port settings
+#include <time.h>  //time(), clock_gettime()
+#include <unistd.h>  //read, write, close, usleep, issatty, getopt
 
 #define TREES 4
 #define MAX_RECORDS 200
 
-typedef struct {
+typedef struct { 
   int basket, banana, phase, fallen, caught;
   int speed, running, finished, limit;
 } GameState;
@@ -27,10 +27,12 @@ typedef struct {
   int caught, fallen, speed, limit;
 } Score;
 
+/*current game state, default values */
 static GameState game = {.basket = 1, .speed = 1, .limit = 25};
-static char device[128] = "/dev/ttyACM0";
-static char score_file[128] = "scores.txt";
-static char player[40] = "Játékos";
+static char device[128] = "/dev/ttyACM0";  //board
+static char score_file[128] = "scores.txt";  //default score saving file
+static char player[40] = "Játékos";  //default player's name
+
 /* Variables for editing the player name. */
 static bool editing_name = false;
 static char typed_name[40] = "";
@@ -39,31 +41,34 @@ static size_t typed_length = 0;
 /* Start the game automatically with the -s option. */
 static bool auto_start = false;
 static int start_speed = 1, start_limit = 25;
-static int serial_fd = -1;
+static int serial_fd = -1; //-1 not open
 static bool speed_given = false, limit_given = false;
 static bool have_state = false, was_running = false, score_saved = false;
 static bool name_given = false;
 
 /* New @STATE lines only mark the screen as outdated; the main loop redraws*/
 static bool redraw_needed = false;
-static unsigned long state_count = 0;
+static unsigned long state_count = 0;  
 
 /* Interactive help and game configuration. */
 static bool showing_help = false;
-static char setting_mode = '\0';
+static char setting_mode = '\0';  //'v' for speed, 'm" for banana limit
 static char setting_text[12] = "";
 static size_t setting_length = 0;
-static char feedback[128] = "";
+static char feedback[128] = "";  //message line shown at the botton of the screen
 
 /* Keep the warning visible during the game. */
 static bool setting_warning = false;
-static struct termios old_terminal;
+static struct termios old_terminal;  //original terminal settings, saved so they can be restored on exit
 static bool terminal_changed = false;
+/* exit request flag. Set by the signal handler (ctrl+c), by 'q' key, or on errprs
+  all loops stop when it becomes non-zero
+  volatile sig_atomic_t is the type that is safe to write from a signal handler */
 static volatile sig_atomic_t stopping = 0;
 
-static void cursor_below(void);
+static void cursor_below(void); //send_command() uses it
 
-/* Ctrl+C requests exit; cleanup happens in main(), not in the handler. */
+/* Ctrl+C requests exit; it only sets the 'stopping flag', cleanup happens in main(), not in the handler. */
 static void stop_handler(int signal_number) {
   (void)signal_number;
   stopping = 1;
@@ -89,37 +94,51 @@ static void help(const char *program) {
 }
 
 /* Parse the input completely; atoi() would silently accept invalid text. */
+/*convert a string to an integer and reject trailing characters or out-of-range values*/
 static bool parse_number(const char *text, int minimum, int maximum,
                          int *result) {
   char *end;
   long number;
-  errno = 0;
-  number = strtol(text, &end, 10);
+  errno = 0;  //errno !=0 overflow
+  number = strtol(text, &end, 10);  //reports errors
+
   if (errno || end == text || *end != '\0' || number < minimum ||
-      number > maximum)
+      number > maximum) //in case of overflow, no digits at all, extra character after the number, out of range
     return false;
+
   *result = (int)number;
   return true;
 }
 
+/*open and configure the serial port: raw mode, 115200 baud, 8 data bits
+returns the file descriptor, or -1 on any error */
 static int open_serial(const char *port) {
-  int fd = open(port, O_RDWR | O_NOCTTY);
+  int fd = open(port, O_RDWR | O_NOCTTY);//O:RDWR: read and write
+  ///O_NOCITTY: the port must not become out controlling terminal 
   if (fd < 0)
     return -1;
 
+  /*read the current port settings, modify them, then apply them*/
   struct termios settings;
   if (tcgetattr(fd, &settings) != 0) {
     close(fd);
     return -1;
   }
-  cfmakeraw(&settings);
-  settings.c_cflag &= ~(PARENB | CSTOPB | CSIZE);
-  settings.c_cflag |= CS8 | CLOCAL | CREAD;
+
+  cfmakeraw(&settings); //turn off all terminal processing(echo, line editing, etc), so bytes pass through unchanged
+  settings.c_cflag &= ~(PARENB | CSTOPB | CSIZE);  //clear parity, 2-stop bit and characrer-size bits
+  settings.c_cflag |= CS8 | CLOCAL | CREAD; //select 8 data bits, ignore modem control lines, enable the receiver
+
+  /*read() blocks until at least 1 byte is available(VMIN=1) with no timeout
+  (VTIME=0*/
   settings.c_cc[VMIN] = 1;
   settings.c_cc[VTIME] = 0;
+
+  //input and output speed: 115200 baud
   cfsetispeed(&settings, B115200);
   cfsetospeed(&settings, B115200);
-  if (tcsetattr(fd, TCSANOW, &settings) != 0) {
+
+  if (tcsetattr(fd, TCSANOW, &settings) != 0) {  //apply the settings immediately(TCSANOW)
     close(fd);
     return -1;
   }
@@ -129,11 +148,13 @@ static int open_serial(const char *port) {
 /* Send a complete command; the firmware expects v3\n or m50\n. */
 static bool send_command(const char *command) {
   size_t length = strlen(command), sent = 0;
+
   while (sent < length) {
     ssize_t n = write(serial_fd, command + sent, length - sent);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0) {
+    if (n < 0 && errno == EINTR) //if interrupted by a signal before anything was written
+      continue;  //try again 
+
+    if (n <= 0) {  //real error or 0 bytes written 
       cursor_below();
       perror("Soros port írása");
       stopping = 1;
@@ -147,9 +168,13 @@ static bool send_command(const char *command) {
 /* The screen is first built in memory, so only the lines that changed since
  * the previous frame have to be sent to the terminal. */
 #define FRAME_SIZE 4096
-static char frame[FRAME_SIZE], last_frame[FRAME_SIZE];
+static char frame[FRAME_SIZE], last_frame[FRAME_SIZE];  //frame:screen being built now
+//last_frame: what is currently shown on the terminal
+
 static size_t frame_length = 0, last_length = 0;
-static bool force_full = true;
+static bool force_full = true;  //true: next send_frame() clears and redraws the whole screen
+//at start. after resize, after the leaderboard
+
 static volatile sig_atomic_t resized = 0;
 
 /* A resized terminal must be redrawn completely. */
@@ -158,14 +183,16 @@ static void resize_handler(int signal_number) {
   resized = 1;
 }
 
-/* printf() into the frame buffer. */
+/* printf() into the frame buffer. 
+attribute lets the compiler check printf-style arguments*/
 __attribute__((format(printf, 1, 2))) static void out(const char *format, ...) {
-  if (frame_length + 1 >= sizeof(frame))
+  if (frame_length + 1 >= sizeof(frame))  //buffer (almost) full, ignore further output
     return;
+
   va_list args;
   va_start(args, format);
   int n = vsnprintf(frame + frame_length, sizeof(frame) - frame_length, format,
-                    args);
+                    args); //format into the remaining space, n=length the text would have
   va_end(args);
   if (n > 0)
     frame_length += (size_t)n < sizeof(frame) - frame_length
@@ -179,7 +206,7 @@ static size_t count_lines(const char *text, size_t length) {
     if (text[i] == '\n')
       ++lines;
   return lines;
-}
+}//number of text lines in a buffer
 
 static size_t line_length(const char *text, size_t remaining) {
   const char *end = memchr(text, '\n', remaining);
@@ -195,11 +222,12 @@ static void cursor_below(void) {
 /* Send the frame: only the changed lines are rewritten (a moving basket costs
  * a few dozen bytes), and everything leaves in a single write(). */
 static void send_frame(void) {
-  if (!isatty(STDOUT_FILENO)) {
+  if (!isatty(STDOUT_FILENO)) {  //ouput is a file, nota  terminal: no escape codes, print the frame as it is
     fputs(frame, stdout);
     fflush(stdout);
     return;
   }
+
   if (!force_full && frame_length == last_length &&
       memcmp(frame, last_frame, frame_length) == 0)
     return; /* Nothing changed on the screen. */
@@ -210,25 +238,29 @@ static void send_frame(void) {
   struct winsize window;
   bool partial = !force_full && ioctl(STDOUT_FILENO, TIOCGWINSZ, &window) == 0 &&
                  window.ws_row >= lines && window.ws_row >= old_lines;
+  //line by line update: not forced, terminal size is known, and the window is tall enough for both frames
 
   if (!partial) {
     printf("\033[H\033[J%s", frame);
   } else {
     size_t pos = 0, old_pos = 0;
     for (size_t row = 1; pos < frame_length; ++row) {
+      //length of this line in the new frame
       size_t length = line_length(frame + pos, frame_length - pos);
       size_t old_length = 0;
       bool same = false;
-      if (old_pos < last_length) {
+
+      if (old_pos < last_length) {//find the same line in the old frame and check if they're identical
         old_length = line_length(last_frame + old_pos, last_length - old_pos);
         same = old_length == length &&
                memcmp(frame + pos, last_frame + old_pos, length) == 0;
       }
-      if (!same)
+      if (!same)  //line changed: go to this row print the new text and erase the rest of the row
         printf("\033[%zu;1H%.*s\033[K", row, (int)length, frame + pos);
       pos += length + 1;
       old_pos += old_length + 1;
     }
+
     if (old_lines > lines) /* The new frame is shorter: clear the rest. */
       printf("\033[%zu;1H\033[J", lines + 1);
   }
@@ -237,7 +269,8 @@ static void send_frame(void) {
   memcpy(last_frame, frame, frame_length + 1);
   last_length = frame_length;
   force_full = false;
-}
+}//\033[H cursor at terminal left upper corner, [J: delete text after the cursor
+
 
 /* Draw the board from the nine numbers received from the microcontroller. */
 static void draw_game(void) {
@@ -272,6 +305,8 @@ static void draw_game(void) {
     return;
   }
 
+
+/*nromal game screen*/
   out("\n========= BANÁNFA =========\n");
   out("Játékos: %s | Sebesség: %d/5 | Banánlimit: %d\n", player, game.speed,
       game.limit);
@@ -379,14 +414,16 @@ static void save_score(void) {
   if (when)
     strftime(date, sizeof(date), "%Y-%m-%d %H:%M", when);
 
-  FILE *file = fopen(score_file, "a");
+  FILE *file = fopen(score_file, "a");  //open in append mode so the old results are kept
   if (!file) {
     perror("Eredmény mentése");
     return;
   }
+
   if (fprintf(file, "%s\t%s\t%d\t%d\t%d\t%d\n", date, player, game.caught,
               game.fallen, game.limit, game.speed) < 0)
     perror("Eredmény írása");
+
   if (fclose(file) != 0)
     perror("Eredményfájl lezárása");
 }
@@ -402,6 +439,7 @@ static void handle_line(const char *line) {
              &next.banana, &next.phase, &next.fallen, &next.caught, &next.speed,
              &next.running, &next.finished, &next.limit, &extra) != 9)
     return;
+
   if (next.basket < 0 || next.basket >= TREES || next.banana < 0 ||
       next.banana >= TREES || next.phase < 0 || next.phase > 2 ||
       next.fallen < 0 || next.fallen > 99 || next.caught < 0 ||
@@ -411,11 +449,12 @@ static void handle_line(const char *line) {
       (next.finished != 0 && next.finished != 1))
     return;
 
-  /* A completed run is recorded once, not once per repeated status frame. */
+  /* A new game has just started. A completed run is recorded once, not once per repeated status frame. */
   if (next.running && !game.running) {
     was_running = true;
     score_saved = false;
   }
+  /*accept the new state and count it */
   game = next;
   state_count++;
 
@@ -423,8 +462,9 @@ static void handle_line(const char *line) {
   if (!game.running) {
     setting_warning = false;
   }
-  have_state = true;
-  if (game.finished && was_running && !score_saved) {
+  have_state = true;//from now on we know the state of the board
+
+  if (game.finished && was_running && !score_saved) { 
     save_score();
     score_saved = true;
     was_running = false;
@@ -448,13 +488,14 @@ static void receive_serial(void) {
     stopping = 1;
     return;
   }
+
   for (ssize_t i = 0; i < size; ++i) {
     char ch = buffer[i];
-    if (ch == '\n') {
+    if (ch == '\n') {  //end of line
       line[used] = '\0';
       handle_line(line);
       used = 0;
-    } else if (ch != '\r') {
+    } else if (ch != '\r') {  //ignore space, store every character
       if (used + 1 < sizeof(line))
         line[used++] = ch;
       else
@@ -471,7 +512,7 @@ static void handle_setting_key(char ch) {
     /* Escape cancels the setting. */
     setting_mode = '\0';
     snprintf(feedback, sizeof(feedback), "Beállítás megszakítva.");
-  } else if (ch == 8 || ch == 127) {
+  } else if (ch == 8 || ch == 127) {   //backspace(8), delete(127)
     /* Backspace removes the last character. */
     if (setting_length > 0) {
       setting_text[--setting_length] = '\0';
@@ -671,17 +712,22 @@ static void redraw_if_needed(void) {
 
 /* Wait for a new @STATE line from the board, at most timeout_ms. */
 static bool wait_for_state(int timeout_ms) {
-  unsigned long seen = state_count;
+  /*remember the counter, if it changes, a new state has been parsed */
+  unsigned long seen = state_count; 
   long long deadline = now_ms() + timeout_ms;
+
   while (!stopping) {
     long long left = deadline - now_ms();
     if (left <= 0)
       break;
+
+    /*poll () sleeps until the serial port has data or the reamining time runs out */
     struct pollfd serial = {.fd = serial_fd, .events = POLLIN};
     int ready = poll(&serial, 1, (int)left);
     if (ready < 0 && errno != EINTR)
       break;
-    if (ready > 0) {
+
+    if (ready > 0) {  //data is available: read it, redraw, and report success if a new state has parsed
       receive_serial();
       redraw_if_needed();
       if (state_count != seen)
@@ -718,7 +764,8 @@ static void apply_setting(char kind, int value) {
                            "fejlesztőkártya."
                          : "A banánlimit beállítását nem erősítette meg a "
                            "fejlesztőkártya.");
-  if (sent && !stopping)
+
+  if (sent && !stopping)  //pause 100ms after sending because the board handles one command at a time
     usleep(100000);
 }
 
@@ -772,6 +819,7 @@ int main(int argc, char *argv[]) {
       return 1;
     }
   }
+
   /* The remaining words belong to the name: -n Próba Minta. */
   if (optind != argc) {
     if (!name_given) {
@@ -786,7 +834,8 @@ int main(int argc, char *argv[]) {
       memcpy(player + used + 1, argv[optind], add + 1);
     }
   }
-
+  
+  /*open and configure the serial port, exit with an error message if it fails */
   serial_fd = open_serial(device);
   if (serial_fd < 0) {
     perror(device);
@@ -794,6 +843,8 @@ int main(int argc, char *argv[]) {
   }
 
   /* Noncanonical mode delivers b/j keys immediately without Enter. */
+  /*save the original terminal settings, turn off line buffering (ICANON)
+  and echo(ECHO) on stdin  */
   if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &old_terminal) == 0) {
     struct termios raw = old_terminal;
     raw.c_lflag &= ~(ICANON | ECHO);
@@ -802,6 +853,8 @@ int main(int argc, char *argv[]) {
     if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0)
       terminal_changed = true;
   }
+
+  /*signal handlers */
   signal(SIGINT, stop_handler);
   signal(SIGTERM, stop_handler);
   signal(SIGWINCH, resize_handler);
@@ -833,8 +886,10 @@ int main(int argc, char *argv[]) {
   if (!stopping && auto_start)
     send_command("s");
 
+  /*the two file descriptors watched by poll(): [0] keyboard(stdin), [1]serial port */
   struct pollfd inputs[2] = {{.fd = STDIN_FILENO, .events = POLLIN},
                              {.fd = serial_fd, .events = POLLIN}};
+
   bool show_game_after_table = false;
   while (!stopping) {
     if (resized) {
@@ -850,14 +905,17 @@ int main(int argc, char *argv[]) {
       perror("poll");
       break;
     }
+
     if (inputs[1].revents & (POLLERR | POLLHUP | POLLNVAL))
       break;
-    if (inputs[1].revents & POLLIN)
+    if (inputs[1].revents & POLLIN) //serail data is available and parse it
       receive_serial();
+
     redraw_if_needed();
     if (inputs[0].revents & POLLIN) {
       char keys[32];
       ssize_t count = read(STDIN_FILENO, keys, sizeof(keys));
+
       if (count <= 0)
         inputs[0].fd = -1; /* No terminal input available. */
       else
@@ -883,7 +941,7 @@ int main(int argc, char *argv[]) {
           }
         }
     }
-    if (inputs[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+    if (inputs[0].revents & (POLLERR | POLLHUP | POLLNVAL)) //errors on stdin: stop watching it
       inputs[0].fd = -1;
   }
 
@@ -893,11 +951,13 @@ int main(int argc, char *argv[]) {
     (void)tcdrain(serial_fd);
     close(serial_fd);
   }
-  if (isatty(STDOUT_FILENO)) {
+
+  if (isatty(STDOUT_FILENO)) {  //restore the terminal and put the cursor below the game
     cursor_below();
     printf("\033[?25h");
   }
-  if (terminal_changed)
+
+  if (terminal_changed)//restore the original terminal settings
     tcsetattr(STDIN_FILENO, TCSANOW, &old_terminal);
   puts("\nA Linux-program kilépett, a játék leállítva.");
   return 0;
